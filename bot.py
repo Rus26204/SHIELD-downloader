@@ -15,9 +15,9 @@ from openpyxl import Workbook
 from openpyxl.styles import Font, PatternFill, Alignment, Border, Side
 from openpyxl.utils import get_column_letter
 
-# Импортируем коллекцию цитат из соседнего модуля
-# (365+ мемных цитат про Джейсона Стэтхема — на каждый день года)
-from quotes import STATHAM_QUOTES
+# Импортируем коллекцию чёрных анекдотов из соседнего модуля
+# (~80 анекдотов — один на день, выбирается по дню года)
+from quotes import DARK_JOKES
 
 # ========== ПРОСТОЙ HTTP СЕРВЕР ДЛЯ RENDER PING ==========
 class HealthHandler(BaseHTTPRequestHandler):
@@ -129,16 +129,16 @@ RU_MONTHS = {
 
 def get_daily_quote() -> str:
     """
-    Возвращает цитату дня по Джейсону Стэтхему.
-    Выбор по дню года — цитата одна на весь день, завтра (00:00) сменится.
+    Возвращает чёрный анекдот дня.
+    Выбор по дню года — один анекдот на весь день, завтра (00:00) сменится.
     """
     today = datetime.now()
     # Номер дня в году: 1 января = 1, 31 декабря = 365 (или 366 в високосный год)
     day_of_year = today.timetuple().tm_yday
     # Берём по модулю длины списка, чтобы не вылететь за пределы
     # (хотя 366 цитат покрывают весь год, включая високосный)
-    index = day_of_year % len(STATHAM_QUOTES)
-    return STATHAM_QUOTES[index]
+    index = day_of_year % len(DARK_JOKES)
+    return DARK_JOKES[index]
 
 
 def get_current_month_name() -> str:
@@ -182,15 +182,31 @@ def fetch_platshield_data(month_num: int, year: int, month_name: str) -> tuple:
     logger.info(f"Запрос к platshield.com: {url}")
 
     try:
+        # Timeout: 15 сек на соединение, 30 сек на чтение ответа.
+        # Если platshield тормозит — бот быстро сдастся, а не зависнет на минуту.
         response = requests.get(
             url,
-            timeout=60,
+            timeout=(15, 30),
             headers={"User-Agent": "SHIELD-Bot/1.0"},
         )
         response.raise_for_status()
+        # Проверяем Content-Type — иногда platshield отдаёт HTML с ошибкой
+        content_type = response.headers.get("Content-Type", "")
+        if "json" not in content_type.lower():
+            logger.error(
+                f"Platshield отдал не JSON (Content-Type: {content_type}). "
+                f"Первые 200 символов: {response.text[:200]}"
+            )
+            return {}, [f"Не JSON ответ (Content-Type: {content_type})"]
         data = response.json()
+    except requests.Timeout:
+        logger.error("Таймаут при запросе к platshield.com (>30 сек)")
+        return {}, ["Таймаут platshield.com (>30 сек)"]
+    except requests.RequestException as e:
+        logger.error(f"Сетевая ошибка platshield.com: {e}")
+        return {}, [f"Сетевая ошибка: {str(e)[:120]}"]
     except Exception as e:
-        logger.error(f"Ошибка запроса к platshield.com: {e}")
+        logger.error(f"Неожиданная ошибка запроса к platshield.com: {e}")
         return {}, [f"API запрос: {str(e)[:120]}"]
 
     if not data or not isinstance(data, dict) or "sheets" not in data:
@@ -530,82 +546,103 @@ async def download_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Команда /download - сразу скачивает и присылает xlsx + CSV без кнопки"""
     user = update.effective_user
     logger.info(f"Пользователь {user.id} запросил /download")
+    start_time = time.time()
 
-    # Определяем текущий месяц и год для имён листов и slug'а
-    now = datetime.now()
-    month_name = get_current_month_name()
-    year_str = now.strftime("%Y")
-    logger.info(f"Текущий месяц: {month_name} {year_str}")
-
-    # Одно информационное сообщение перед началом работы — цитата дня
-    quote = get_daily_quote()
-    await update.message.reply_text(
-        f"⏳ Формирую сводный xlsx и исходные CSV...\n\n"
-        f"📝 Цитата дня:\n_{quote}_"
-    )
-
-    # Скачиваем данные с platshield.com — сразу получаем готовые rows
-    sheets_data, errors = fetch_platshield_data(
-        month_num=now.month,
-        year=now.year,
-        month_name=month_name,
-    )
-
-    if not sheets_data:
-        await update.message.reply_text(
-            "❌ Не удалось скачать данные с platshield.com\n"
-            "Проверьте, что лист за текущий месяц существует."
-        )
-        return
-
-    # Собираем один общий xlsx
     try:
-        xlsx_bytes = build_xlsx(sheets_data)
-    except Exception as e:
-        logger.error(f"Ошибка сборки xlsx: {e}")
-        await update.message.reply_text(f"❌ Ошибка при сборке xlsx: {str(e)[:100]}")
-        return
+        # Определяем текущий месяц и год для имён листов и slug'а
+        now = datetime.now()
+        month_name = get_current_month_name()
+        year_str = now.strftime("%Y")
+        logger.info(f"Текущий месяц: {month_name} {year_str}")
 
-    # Файл всегда называется pls.xlsx (имя фиксированное, без даты)
-    filename = "pls.xlsx"
-
-    # Подсчёт строк в каждом листе для отчёта
-    sheet_stats = []
-    for name, rows in sheets_data.items():
-        sheet_stats.append(f"• {name}: {len(rows)} строк")
-
-    caption = (
-        f"🛡️ SHIELD — {month_name} {year_str}\n\n"
-        + "\n".join(sheet_stats)
-    )
-    if errors:
-        caption += f"\n\n⚠️ Ошибки: {len(errors)}"
-
-    await context.bot.send_document(
-        chat_id=update.effective_chat.id,
-        document=xlsx_bytes,
-        filename=filename,
-        caption=caption
-    )
-    logger.info(f"Отправлен файл: {filename} ({len(xlsx_bytes)} байт) пользователю {user.id}")
-
-    # Дополнительно отправляем CSV-файлы по каждому листу отдельно.
-    # CSV генерируется из тех же rows, что и xlsx (без замен банков).
-    for display_name, rows in sheets_data.items():
-        csv_filename = f"{display_name}.csv"
+        # ОДНО информационное сообщение отправляем ПЕРВЫМ ДЕЛОМ,
+        # ещё до любых сетевых операций — пользователь видит что бот жив
         try:
-            csv_bytes = rows_to_csv_bytes(rows)
-            await context.bot.send_document(
-                chat_id=update.effective_chat.id,
-                document=csv_bytes,
-                filename=csv_filename,
+            quote = get_daily_quote()
+            await update.message.reply_text(
+                f"⏳ Формирую сводный xlsx и исходные CSV...\n\n"
+                f"🎭 Анекдот дня:\n_{quote}_"
             )
-            logger.info(f"Отправлен CSV: {csv_filename} ({len(csv_bytes)} байт)")
+            logger.info(f"Цитата отправлена ({time.time() - start_time:.1f} сек)")
         except Exception as e:
-            logger.error(f"Ошибка отправки CSV {csv_filename}: {e}")
-            await update.message.reply_text(f"❌ Не удалось отправить {csv_filename}")
+            logger.error(f"Не удалось отправить цитату: {e}")
 
-    logger.info(f"Завершено для пользователя {user.id}")
+        # Скачиваем данные с platshield.com — сразу получаем готовые rows
+        sheets_data, errors = fetch_platshield_data(
+            month_num=now.month,
+            year=now.year,
+            month_name=month_name,
+        )
+        logger.info(f"Данные скачаны за {time.time() - start_time:.1f} сек")
+
+        if not sheets_data:
+            await update.message.reply_text(
+                "❌ Не удалось скачать данные с platshield.com\n"
+                f"Ошибка: {errors[0] if errors else 'нет данных'}\n\n"
+                "Проверьте, что лист за текущий месяц существует."
+            )
+            return
+
+        # Собираем один общий xlsx
+        try:
+            xlsx_bytes = build_xlsx(sheets_data)
+            logger.info(f"XLSX собран за {time.time() - start_time:.1f} сек, размер: {len(xlsx_bytes)} байт")
+        except Exception as e:
+            logger.error(f"Ошибка сборки xlsx: {e}", exc_info=True)
+            await update.message.reply_text(f"❌ Ошибка при сборке xlsx: {str(e)[:100]}")
+            return
+
+        # Файл всегда называется pls.xlsx (имя фиксированное, без даты)
+        filename = "pls.xlsx"
+
+        # Подсчёт строк в каждом листе для отчёта
+        sheet_stats = []
+        for name, rows in sheets_data.items():
+            sheet_stats.append(f"• {name}: {len(rows)} строк")
+
+        caption = (
+            f"🛡️ SHIELD — {month_name} {year_str}\n\n"
+            + "\n".join(sheet_stats)
+        )
+        if errors:
+            caption += f"\n\n⚠️ Ошибки: {len(errors)}"
+
+        await context.bot.send_document(
+            chat_id=update.effective_chat.id,
+            document=xlsx_bytes,
+            filename=filename,
+            caption=caption
+        )
+        logger.info(f"XLSX отправлен за {time.time() - start_time:.1f} сек")
+
+        # Дополнительно отправляем CSV-файлы по каждому листу отдельно.
+        # CSV генерируется из тех же rows, что и xlsx (без замен банков).
+        for display_name, rows in sheets_data.items():
+            csv_filename = f"{display_name}.csv"
+            try:
+                csv_bytes = rows_to_csv_bytes(rows)
+                await context.bot.send_document(
+                    chat_id=update.effective_chat.id,
+                    document=csv_bytes,
+                    filename=csv_filename,
+                )
+                logger.info(f"CSV отправлен: {csv_filename} ({len(csv_bytes)} байт)")
+            except Exception as e:
+                logger.error(f"Ошибка отправки CSV {csv_filename}: {e}")
+                await update.message.reply_text(f"❌ Не удалось отправить {csv_filename}")
+
+        logger.info(f"Завершено для пользователя {user.id}, общее время: {time.time() - start_time:.1f} сек")
+
+    except Exception as e:
+        # Любая непредвиденная ошибка — отправляем пользователю, чтобы не молчал
+        logger.error(f"Критическая ошибка в download_command: {e}", exc_info=True)
+        try:
+            await update.message.reply_text(
+                f"❌ Произошла ошибка при обработке /download:\n{str(e)[:200]}\n\n"
+                f"Попробуйте позже или обратитесь к администратору."
+            )
+        except Exception:
+            pass  # если даже это не отправилось — ничего не поделаешь
 
 
 async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
