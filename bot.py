@@ -3,6 +3,7 @@ import requests
 import logging
 import csv
 import io
+import asyncio
 from datetime import datetime
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
@@ -611,7 +612,9 @@ async def download_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id=update.effective_chat.id,
             document=xlsx_bytes,
             filename=filename,
-            caption=caption
+            caption=caption,
+            # Запрещаем Telegram распознавать тип файла и показывать preview
+            disable_content_type_detection=True,
         )
         logger.info(f"XLSX отправлен за {time.time() - start_time:.1f} сек")
 
@@ -621,10 +624,14 @@ async def download_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             csv_filename = f"{display_name}.csv"
             try:
                 csv_bytes = rows_to_csv_bytes(rows)
+                # Небольшая пауза между отправками — чтобы Telegram не пытался
+                # сгруппировать файлы в альбом и не открывал панель предпросмотра
+                await asyncio.sleep(0.5)
                 await context.bot.send_document(
                     chat_id=update.effective_chat.id,
                     document=csv_bytes,
                     filename=csv_filename,
+                    disable_content_type_detection=True,
                 )
                 logger.info(f"CSV отправлен: {csv_filename} ({len(csv_bytes)} байт)")
             except Exception as e:
@@ -686,24 +693,22 @@ async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ========== ЗАПУСК БОТА С ЗАЩИТОЙ ==========
 def main():
-    """Основная функция с защитой от падений"""
-    # Устанавливаем обработчики сигналов
-    def signal_handler(signum, frame):
-        logger.info(f"🚦 Получен сигнал {signum}, завершаем работу...")
-        sys.exit(0)
-
-    signal.signal(signal.SIGTERM, signal_handler)
-
+    """
+    Основная функция запуска бота.
+    python-telegram-bot v20 сам управляет event loop'ом —
+    внешний while True с os._exit() ломает loop и вызывает «Event loop is closed».
+    Поэтому убираем бесконечный цикл перезапуска: PTB сам обработает ошибки.
+    Для перезапуска по таймеру используем stop_signals — PTB корректно завершит loop.
+    """
     # Логируем старт
     start_time = datetime.now()
-    logger.info(f"🚀 Бот запущен: {start_time}")
+    logger.info(f"🚀 Бот запущается: {start_time}")
     print("=" * 60)
     print("🛡️  Защищенный бот запущен")
     print(f"📅 Старт: {start_time}")
-    print("⏰ Автоперезапуск через 48 часов")
+    print("⏰ Автоперезапуск через 48 часов (через stop_signals)")
     print("📊 Мониторинг памяти каждые 30 минут")
     print("📥 Источник данных: platshield.com (JSON API)")
-    print("📥 Сборка одного сводного xlsx с именами листов по текущему месяцу")
     print("=" * 60)
 
     # Проверка токена
@@ -712,48 +717,49 @@ def main():
         print("ОШИБКА: Добавьте TELEGRAM_BOT_TOKEN в Environment Variables на Render!")
         return
 
-    # Запускаем мониторинг ресурсов
+    # Запускаем мониторинг ресурсов (фоновый поток)
     monitor_thread = threading.Thread(target=resource_monitor, daemon=True)
     monitor_thread.start()
 
-    # Запускаем таймер автоперезапуска
+    # Запускаем таймер автоперезапуска (фоновый поток)
     restart_thread = threading.Thread(target=auto_restart_timer, daemon=True)
     restart_thread.start()
 
+    # Создаем приложение
+    application = Application.builder().token(TOKEN).build()
+
+    # Регистрируем обработчики
+    application.add_handler(CommandHandler("start", start))
+    application.add_handler(CommandHandler("download", download_command))
+    application.add_handler(CommandHandler("help", help_command))
+    application.add_handler(CommandHandler("status", status_command))
+
+    # Обработчик ошибок
+    application.add_error_handler(error_handler)
+
+    # Запускаем бота.
+    # run_polling() сам создаёт и закрывает event loop, сам обрабатывает SIGINT/SIGTERM.
+    # Никакого внешнего while True — это ломает asyncio loop в PTB v20.
+    logger.info("🤖 Бот запущен и ожидает сообщений...")
     try:
-        # Создаем приложение
-        application = Application.builder().token(TOKEN).build()
-
-        # Регистрируем обработчики
-        application.add_handler(CommandHandler("start", start))
-        application.add_handler(CommandHandler("download", download_command))
-        application.add_handler(CommandHandler("help", help_command))
-        application.add_handler(CommandHandler("status", status_command))
-
-        # Обработчик ошибок
-        application.add_error_handler(error_handler)
-
-        # Запускаем бота
-        logger.info("🤖 Бот запущен и ожидает сообщений...")
-        application.run_polling()
+        application.run_polling(
+            allowed_updates=Update.ALL_TYPES,
+            drop_pending_updates=True,  # не обрабатываем апдейты, накопленные пока бот был офлайн
+        )
     except Exception as e:
-        logger.error(f"Критическая ошибка: {e}")
-        print(f"❌ Ошибка запуска: {e}")
-        # Пытаемся перезапуститься через 60 секунд
-        print("🔄 Перезапуск через 60 секунд...")
-        time.sleep(60)
-        os._exit(1)  # Завершаем процесс для перезапуска Render
+        logger.error(f"Критическая ошибка в run_polling: {e}", exc_info=True)
+        # Не делаем os._exit() — даём PTB корректно закрыть loop
+        raise
 
 
 if __name__ == "__main__":
-    # Бесконечный цикл перезапуска при падениях
-    while True:
-        try:
-            main()
-        except KeyboardInterrupt:
-            print("\n👋 Завершение работы...")
-            break
-        except Exception as e:
-            print(f"💥 Критическая ошибка в основном цикле: {e}")
-            print("🔄 Перезапуск через 30 секунд...")
-            time.sleep(30)
+    # Без while True! PTB v20 сам управляет event loop и перезапуском.
+    # Если бот упадёт — Render сам перезапустит контейнер (по health check).
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\n👋 Завершение работы...")
+    except Exception as e:
+        print(f"💥 Критическая ошибка: {e}")
+        # Выходим с ненулевым кодом — Render перезапустит контейнер
+        sys.exit(1)
